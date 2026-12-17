@@ -1,0 +1,88 @@
+name: Research workbook integrity and review
+
+# This checks archive/XML integrity only; it does not reproduce the studies.
+# No Bird-to-GitHub delivery mechanism is configured by this workflow.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.xlsx'
+      - '.github/workflows/research-validation.yml'
+
+permissions: {}
+
+jobs:
+  validate-and-propose:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check workbook container and XML, prepare deterministic report
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p research-validation
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import zipfile
+          import xml.etree.ElementTree as ET
+
+          files = sorted(Path('.').glob('*.xlsx'))
+          if not files:
+              raise SystemExit('No root-level XLSX files found; cannot validate.')
+          rows = []
+          for path in files:
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f'Unsafe workbook path: {path}')
+              data = path.read_bytes()
+              with zipfile.ZipFile(path) as archive:
+                  bad = archive.testzip()
+                  if bad:
+                      raise SystemExit(f'{path}: CRC failure in {bad}')
+                  names = set(archive.namelist())
+                  required = {'[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml'}
+                  missing = required - names
+                  if missing:
+                      raise SystemExit(f'{path}: missing required package parts: {sorted(missing)}')
+                  xml_parts = [n for n in names if n.endswith(('.xml', '.rels'))]
+                                      for name in xml_parts:
+                                          ET.fromstring(archive.read(name))
+                                                 workbook = ET.fromstring(archive.read('xl/workbook.xml'))
+                                                 ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+                                                 sheets = [s.attrib.get('name', '') for s in workbook.findall('s:sheets/s:sheet', ns)]
+                                                                             if not sheets or any(not name for name in sheets):
+                                                                                                                        raise SystemExit(f'{path}: no named worksheets found')
+                                                                                                                rows.append({'file': path.name, 'sha256': hashlib.sha256(data).hexdigest(), 'sheets': sheets, 'xml_parts_checked': len(xml_parts)})
+                                                                                                            report = {'scope': 'Root-level XLSX ZIP CRC, required package parts, XML well-formedness and worksheet names only.', 'limitations': 'Does not run workbook code, recalculate formulas, validate data or scientific results, or establish independent reproducibility. Bird results are not automatically delivered by this workflow.', 'workbooks': rows}
+                                                                                                            Path('research-validation/workbook-integrity.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+                                                                                                            print(f'Validated container/XML integrity for {len(rows)} workbook(s); scientific results were not validated.')
+                                                                                                            PY
+                                                                                                        - name: Create review branch and pull request if report changed
+                                                                                                          shell: bash
+                                                                                                          env:
+                                                                                                            GH_TOKEN: ${{ github.token }}
+                                                                                                          run: |
+                                                                                                            set -euo pipefail
+                                                                                                            if git diff --quiet -- research-validation/workbook-integrity.json && [ -z "$(git ls-files --others --exclude-standard -- research-validation/workbook-integrity.json)" ]; then
+                                                                                                              echo 'No report change; no pull request needed.'
+                                                                                                              exit 0
+                                                                                                            fi
+                                                                                                            branch="automation/workbook-integrity-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+                                                                                                            git config user.name 'github-actions[bot]'
+                                                                                                            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+                                                                                                            git switch -c "$branch"
+                                                                                                            git add -- research-validation/workbook-integrity.json
+                                                                                                            git commit -m 'Update workbook integrity report'
+                                                                                                            # GitHub CLI supplies credentials without persisting them in the repository.
+                                                                                                            gh auth setup-git
+                                                                                                            git push origin "HEAD:refs/heads/$branch"
+                                                                                                            gh pr create --base main --head "$branch" --title 'Review workbook integrity report' --body 'Automated container and XML checks only. This is not scientific reproduction or verification. Review the changed report before merging; no auto-merge is enabled.'
+                                                                                                  
